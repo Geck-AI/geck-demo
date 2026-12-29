@@ -1,0 +1,22 @@
+#!/bin/sh
+# Stops a commit that contains a key or password. Values are never printed.
+if ! gitleaks git --help >/dev/null 2>&1; then
+  echo "security hook: gitleaks 8.19 or newer is not installed, so this commit was NOT checked."
+  echo "  Mac: brew install gitleaks   Windows: winget install gitleaks"
+  exit 0
+fi
+if ! gitleaks git --pre-commit --staged --redact --no-banner --verbose; then
+  echo ""
+  echo "Commit stopped: a possible key or password was found (see above)."
+  echo "Remove it and use .env or AWS Secrets Manager. If it is a real key, tell Rizwan so it can be replaced."
+  echo "If it is a false alarm, add the comment gitleaks:allow on that line."
+  exit 1
+fi
+# Package check: warning only, and only when a lock file changed.
+if command -v trivy >/dev/null 2>&1; then
+  git diff --cached --name-only --diff-filter=ACM | grep -E '(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|uv\.lock|pubspec\.lock|Cargo\.lock)$' |
+  while IFS= read -r f; do
+    trivy fs --quiet --scanners vuln --severity CRITICAL --ignore-unfixed "$f" || true
+  done
+fi
+exit 0
