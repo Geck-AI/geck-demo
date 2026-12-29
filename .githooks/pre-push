@@ -1,0 +1,11 @@
+#!/bin/sh
+# Working branches change only through pull requests.
+while read -r _local _sha remote _old; do
+  case "$remote" in
+    refs/heads/main|refs/heads/master|refs/heads/dev|refs/heads/develop|refs/heads/development|refs/heads/staging|refs/heads/production|refs/heads/upsc)
+      echo "Push stopped: '${remote#refs/heads/}' changes only through a pull request."
+      echo "Push your own branch instead: git push -u origin HEAD:refs/heads/<your-branch>"
+      exit 1 ;;
+  esac
+done
+exit 0

@@ -1,0 +1,95 @@
+name: Security checks
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  security:
+    runs-on: ubuntu-latest # never the dev server runner
+    timeout-minutes: 15
+    env:
+      GIT_LFS_SKIP_SMUDGE: "1" # large files are not needed for the scan
+      BASE: ${{ github.event.pull_request.base.sha }}
+      HEAD: ${{ github.event.pull_request.head.sha }}
+      # Report only, until this repo variable is set to true.
+      ENFORCE: ${{ vars.SECURITY_ENFORCE || 'false' }}
+    steps:
+      # Plain git instead of actions/checkout, which fails on repos with broken submodules. The token is not saved.
+      - name: Get the code
+        env:
+          TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          git init --quiet .
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          echo "::add-mask::${auth##* }"
+          git -c "http.extraheader=$auth" fetch --quiet --no-tags origin "$BASE" "$HEAD"
+          if git -c "http.extraheader=$auth" fetch --quiet --no-tags origin "refs/pull/$PR/merge"; then
+            git checkout --quiet --detach FETCH_HEAD
+          else
+            git checkout --quiet --detach "$HEAD"
+          fi
+
+      - name: Install tools
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          get() {
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/$1.tgz" "$2"
+            echo "$3  $RUNNER_TEMP/$1.tgz" | sha256sum -c -
+            tar -xzf "$RUNNER_TEMP/$1.tgz" -C "$RUNNER_TEMP/bin" "$1"
+          }
+          get gitleaks https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+          get trivy https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-64bit.tar.gz c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+          pipx install semgrep==1.185.0
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Keys and passwords (Gitleaks)
+        if: ${{ !cancelled() }}
+        run: |
+          code=0
+          gitleaks git --redact --no-banner --verbose --log-opts="$BASE..$HEAD" || code=$?
+          if [ "$code" -ne 0 ]; then
+            echo "::warning title=Gitleaks::Possible key or password in this pull request. See the log."
+            if [ "$ENFORCE" = true ]; then exit "$code"; fi
+          fi
+
+      - name: New package and config problems (Trivy)
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          scan() {
+            (cd "$1" && trivy fs --quiet --scanners vuln,misconfig --severity HIGH,CRITICAL --ignore-unfixed --format json --output "$2.json" .)
+            jq -r '.Results[]? | .Target as $t
+              | ((.Vulnerabilities[]? | [.Severity, .PkgName, .VulnerabilityID, "fixed in " + (.FixedVersion // "?")]),
+                 (.Misconfigurations[]? | [.Severity, $t, .ID, .Title])) | join(" | ")' "$2.json" | sort -u > "$2.txt"
+          }
+          git worktree add --quiet --detach "$RUNNER_TEMP/base" "$BASE"
+          scan "$RUNNER_TEMP/base" "$RUNNER_TEMP/before"
+          scan "$GITHUB_WORKSPACE" "$RUNNER_TEMP/after"
+          comm -13 "$RUNNER_TEMP/before.txt" "$RUNNER_TEMP/after.txt" > "$RUNNER_TEMP/new.txt"
+          echo "All high or critical: $(wc -l < "$RUNNER_TEMP/after.txt"). New in this pull request: $(wc -l < "$RUNNER_TEMP/new.txt")" | tee -a "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/new.txt"
+          if grep -q '^CRITICAL' "$RUNNER_TEMP/new.txt"; then
+            echo "::warning title=Trivy::This pull request adds a critical problem. See the log."
+            if [ "$ENFORCE" = true ]; then exit 1; fi
+          fi
+
+      - name: Risky code (Semgrep)
+        if: ${{ !cancelled() }}
+        run: |
+          code=0
+          semgrep scan --config p/default --metrics=off --severity ERROR --baseline-commit "$BASE" --error || code=$?
+          if [ "$code" -ne 0 ]; then
+            echo "::warning title=Semgrep::Risky code found, or the scan failed. See the log."
+            if [ "$ENFORCE" = true ]; then exit "$code"; fi
+          fi
