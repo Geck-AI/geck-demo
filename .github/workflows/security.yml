@@ -15,15 +15,29 @@ jobs:
     runs-on: ubuntu-latest # never the dev server runner
     timeout-minutes: 15
     env:
+      GIT_LFS_SKIP_SMUDGE: "1" # large files are not needed for the scan
       BASE: ${{ github.event.pull_request.base.sha }}
       HEAD: ${{ github.event.pull_request.head.sha }}
       # Report only, until this repo variable is set to true.
       ENFORCE: ${{ vars.SECURITY_ENFORCE || 'false' }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
+      # Plain git instead of actions/checkout, which fails on repos with broken submodules. The token is not saved.
+      - name: Get the code
+        env:
+          TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          git init --quiet .
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY.git"
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          echo "::add-mask::${auth##* }"
+          git -c "http.extraheader=$auth" fetch --quiet --no-tags origin "$BASE" "$HEAD"
+          if git -c "http.extraheader=$auth" fetch --quiet --no-tags origin "refs/pull/$PR/merge"; then
+            git checkout --quiet --detach FETCH_HEAD
+          else
+            git checkout --quiet --detach "$HEAD"
+          fi
 
       - name: Install tools
         run: |
